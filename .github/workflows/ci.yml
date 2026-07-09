@@ -1,0 +1,248 @@
+# Pipeline de Integración Continua
+# Se ejecuta en cada push a main y en pull requests hacia main
+# Garantiza que el código cumpla con los estándares de calidad antes de fusionarse
+name: CI Pipeline
+
+on:
+  # Disparar el pipeline cuando se hace push a la rama principal
+  push:
+    branches:
+      - main
+  # También disparar cuando se abre o actualiza un pull request hacia main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  integracion-continua:
+    name: Verificación de Calidad - CI Pipeline
+    # Ejecutar en la última versión estable de Ubuntu
+    runs-on: ubuntu-latest
+    # Permisos necesarios para publicar resultados en GitHub Security Code Scanning
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+    steps:
+      # Paso 1: Descargar el código fuente del repositorio
+      - name: Obtener código fuente
+        uses: actions/checkout@v4
+
+      # Paso 2: Configurar el entorno de Node.js versión 20 (LTS)
+      # Se activa el caché de npm para acelerar instalaciones futuras
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      # Paso 3: Restaurar caché de node_modules
+      # La clave incluye el hash de package-lock.json para invalidar el caché
+      # automáticamente cuando cambien las dependencias
+      - name: Restaurar caché de dependencias
+        id: cache-node-modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-20-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-20-
+
+      # Paso 4: Instalar las dependencias del proyecto
+      # Se usa 'npm ci' en lugar de 'npm install' para garantizar
+      # una instalación limpia y reproducible basada en package-lock.json
+      # Se omite si el caché fue restaurado exitosamente
+      - name: Instalar dependencias
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+
+      # Paso 5: Ejecutar el análisis estático del código (linting)
+      # Detecta errores de estilo y posibles bugs antes de correr los tests
+      - name: Verificar estilo de código (lint)
+        run: npm run lint
+
+      # Paso 6: Ejecutar la suite de pruebas automatizadas con Jest
+      # Valida que la lógica del código funcione correctamente
+      - name: Ejecutar pruebas
+        run: npm test
+
+      # Paso 7: Compilar o empaquetar el proyecto
+      # Verifica que el código puede construirse correctamente para producción
+      - name: Compilar proyecto
+        run: npm run build
+
+      # Paso 8: Escanear vulnerabilidades en dependencias del sistema de archivos
+      # Trivy analiza package.json y node_modules en busca de CVEs conocidos
+      # El reporte se sube a GitHub Security (pestaña Security > Code scanning)
+      - name: Escanear vulnerabilidades con Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          # Escanear el sistema de archivos del repositorio (dependencias npm)
+          scan-type: 'fs'
+          scan-ref: '.'
+          # Formato SARIF para integración con GitHub Security Code Scanning
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          # Fallar el pipeline si se encuentran vulnerabilidades CRITICAL o HIGH
+          severity: 'CRITICAL,HIGH'
+          # Incluir vulnerabilidades sin fix disponible
+          ignore-unfixed: false
+          # Limitar el escaneo a dependencias de la aplicación
+          vuln-type: 'library'
+
+      # Paso 9: Publicar resultados de Trivy en GitHub Security Code Scanning
+      # Permite ver las vulnerabilidades directamente en la pestaña Security del repo
+      # Se ejecuta siempre, incluso si el escaneo encontró vulnerabilidades
+      - name: Publicar resultados en GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: 'trivy-vulnerabilidades'
+
+      # Paso 10: Notificar al canal de Slack si algún paso anterior falló
+      # Solo se ejecuta en caso de fallo (if: failure())
+      - name: Notificar fallo en Slack
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "❌ *Pipeline fallido* en `${{ github.repository }}`",
+              "attachments": [
+                {
+                  "color": "danger",
+                  "fields": [
+                    { "title": "Workflow", "value": "${{ github.workflow }}", "short": true },
+                    { "title": "Rama", "value": "${{ github.ref_name }}", "short": true },
+                    { "title": "Ejecutado por", "value": "${{ github.actor }}", "short": true },
+                    { "title": "Ver detalles", "value": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "short": false }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.CARVAJAL_SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  # ─────────────────────────────────────────────
+  # JOB 2: Build y push de imagen Docker a Amazon ECR
+  # Solo se ejecuta en push a main (no en pull requests)
+  # Depende de que el job de calidad haya pasado exitosamente
+  # ─────────────────────────────────────────────
+  build-y-push-ecr:
+    name: Build y Push de Imagen Docker a ECR
+    runs-on: ubuntu-latest
+    needs: integracion-continua
+    # Solo publicar imagen cuando se fusiona código a main, no en PRs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Permisos para autenticarse con AWS usando OIDC (sin credenciales de larga duración)
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      # Descargar el código fuente del repositorio
+      - name: Obtener código fuente
+        uses: actions/checkout@v4
+
+      # Autenticarse en AWS usando OIDC (método seguro sin access keys estáticas)
+      # Requiere configurar el Identity Provider OIDC en la cuenta AWS
+      # y el rol CARVAJAL_AWS_ROLE_ARN con permisos de ECR
+      - name: Autenticarse en AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # Rol IAM asumido via OIDC — no requiere access keys de larga duración
+          role-to-assume: ${{ secrets.CARVAJAL_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.CARVAJAL_AWS_REGION }}
+
+      # Autenticarse en Amazon ECR para poder hacer push de la imagen
+      # Este step obtiene el token de autenticación de ECR automáticamente
+      - name: Autenticarse en Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Configurar Docker Buildx para builds multi-plataforma y caché avanzado
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Construir la imagen Docker y hacer push a ECR
+      # Se usan dos tags:
+      #   - SHA corto del commit (7 caracteres): trazabilidad exacta de qué código contiene
+      #   - 'latest': referencia siempre actualizada al último build de main
+      - name: Construir y publicar imagen en ECR
+        id: build-push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # Tag con SHA corto del commit para trazabilidad y tag 'latest' para conveniencia
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ secrets.CARVAJAL_ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ secrets.CARVAJAL_ECR_REPOSITORY }}:latest
+          # Usar caché de GitHub Actions para acelerar builds subsecuentes
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Metadatos de trazabilidad embebidos en la imagen
+          build-args: |
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            GIT_SHA=${{ github.sha }}
+            GIT_REF=${{ github.ref_name }}
+
+      # Escanear la imagen Docker recién construida en busca de vulnerabilidades
+      # Este escaneo complementa el de dependencias (Paso 8) con un análisis del OS y binarios
+      - name: Escanear imagen Docker con Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'image'
+          image-ref: '${{ steps.login-ecr.outputs.registry }}/${{ secrets.CARVAJAL_ECR_REPOSITORY }}:${{ github.sha }}'
+          format: 'sarif'
+          output: 'trivy-image-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          vuln-type: 'os,library'
+
+      # Publicar resultados del escaneo de imagen en GitHub Security
+      - name: Publicar resultados de imagen en GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-image-results.sarif'
+          category: 'trivy-imagen-docker'
+
+      # Mostrar resumen del build en el log del workflow
+      - name: Mostrar resumen del build
+        run: |
+          echo "## 🐳 Imagen publicada en ECR" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Campo | Valor |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Registry | \`${{ steps.login-ecr.outputs.registry }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Repositorio | \`${{ secrets.CARVAJAL_ECR_REPOSITORY }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Tag SHA | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Tag latest | \`latest\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Digest | \`${{ steps.build-push.outputs.digest }}\` |" >> $GITHUB_STEP_SUMMARY
+
+      # Notificar a Slack si el build o push de la imagen falla
+      - name: Notificar fallo de imagen en Slack
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "❌ *Build/Push de imagen Docker fallido* en `${{ github.repository }}`",
+              "attachments": [
+                {
+                  "color": "danger",
+                  "fields": [
+                    { "title": "Repositorio ECR", "value": "${{ secrets.CARVAJAL_ECR_REPOSITORY }}", "short": true },
+                    { "title": "Commit SHA", "value": "${{ github.sha }}", "short": true },
+                    { "title": "Ejecutado por", "value": "${{ github.actor }}", "short": true },
+                    { "title": "Ver detalles", "value": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "short": false }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.CARVAJAL_SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

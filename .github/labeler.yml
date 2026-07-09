@@ -1,0 +1,22 @@
+# Configuración de labels automáticas según archivos modificados
+# Usado por actions/labeler@v5 en el workflow de validación de PRs
+
+# Label: 'ci' — cambios en workflows o configuración de pipelines
+ci:
+  - changed-files:
+    - any-glob-to-any-file: '.github/**/*'
+
+# Label: 'docs' — cambios en archivos de documentación Markdown
+docs:
+  - changed-files:
+    - any-glob-to-any-file: '**/*.md'
+
+# Label: 'tests' — cambios en archivos de prueba
+tests:
+  - changed-files:
+    - any-glob-to-any-file: 'tests/**/*'
+
+# Label: 'source' — cambios en el código fuente principal
+source:
+  - changed-files:
+    - any-glob-to-any-file: 'src/**/*'
