@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Validar step de tests en workflows",
+      "trigger": "PreToolUse",
+      "matcher": "fs_write|str_replace|fs_append",
+      "action": {
+        "type": "command",
+        "command": "node -e \"\nconst input = require('fs').readFileSync(0, 'utf8');\nconst data = JSON.parse(input);\n\n// Verificar si el archivo destino es un workflow de GitHub Actions\nconst path = data.tool_input && (data.tool_input.path || '');\nif (!path.includes('.github/workflows/')) {\n  process.exit(0);\n}\n\n// Obtener el contenido a escribir\nconst content = data.tool_input.text || data.tool_input.newStr || data.tool_input.content || '';\nif (!content) {\n  process.exit(0);\n}\n\n// Verificar que el contenido incluya un step de tests\nconst hasTestStep = /npm(\\s+run)?\\s+test|jest|vitest|mocha|run:\\s*.*test/i.test(content);\n\nif (!hasTestStep) {\n  process.stderr.write('ERROR: El workflow no incluye un step de tests. Segun los estandares del equipo Carvajal, todos los pipelines deben incluir los steps: lint, test y build (en ese orden). Agrega un step como: npm test o npm run test antes de continuar.');\n  process.exit(2);\n}\n\nprocess.exit(0);\n\"\n"
+      }
+    }
+  ]
+}
