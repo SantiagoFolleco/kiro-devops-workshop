@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Recordar actualizar documentación del pipeline",
+      "trigger": "PostFileSave",
+      "matcher": "\\.github/workflows/.*\\.yml$",
+      "action": {
+        "type": "agent",
+        "prompt": "El usuario acaba de modificar un archivo en .github/workflows/. Recuérdale amablemente que debe revisar y actualizar la documentación en docs/PIPELINE.md para que refleje los cambios realizados. Menciona específicamente qué secciones podrían necesitar actualización según el archivo que fue modificado: descripción de steps, tabla de secrets, diagrama de flujo o la sección de troubleshooting."
+      }
+    }
+  ]
+}
